@@ -46,11 +46,11 @@ jobs:
 
           notes="docs/release-notes/${tag}.md"
 
-          # A draft for this tag may already exist: release-drafter (inherited from upstream)
-          # creates one on every push to main and resolves the next version from the last
-          # published release. `gh release view` sees drafts, so an existence check alone would
-          # answer "already exists" and leave that draft unpublished for ever. Publishing it
-          # here is what we want, with the curated notes when there are some.
+          # A draft for this tag may already exist - one left by release-drafter (inherited from
+          # upstream, removed from this fork) or created by hand in the UI. `gh release view` sees
+          # drafts, so an existence check alone would answer "already exists" and leave that draft
+          # unpublished for ever. Publishing it here is what we want, with the curated notes when
+          # there are some.
           if gh release view "$tag" >/dev/null 2>&1; then
             if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
               echo "publishing the draft that already exists for $tag"
