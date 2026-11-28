@@ -500,7 +500,7 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
 
   if (payload_len > 0 && packet.size >= DATA_OFFSET + payload_len) {
     ESP_LOGV(TAG, "DMP payload (%d): %s", payload_len,
-             format_hex_pretty(packet.data + DATA_OFFSET, payload_len).c_str());
+             t4_hex(packet.data + DATA_OFFSET, payload_len).c_str());
   }
 
   // Check for errors
@@ -1283,7 +1283,7 @@ void BusT4Cover::send_raw_cmd(const std::string &data) {
 
   if (bytes.empty()) return;
 
-  ESP_LOGI(TAG, "Sending raw command: %s", format_hex_pretty(bytes).c_str());
+  ESP_LOGI(TAG, "Sending raw command: %s", t4_hex(bytes).c_str());
   parent_->write_raw(bytes.data(), bytes.size());
 }
 

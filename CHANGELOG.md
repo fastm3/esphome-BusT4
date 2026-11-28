@@ -4,6 +4,13 @@ All notable changes to this fork. The base is
 [`makstech/esphome-BusT4`](https://github.com/makstech/esphome-BusT4) v1.2.2;
 see [Releases](https://github.com/makstech/esphome-BusT4/releases) for the upstream history.
 
+## v1.3.7 — builds with ESPHome 2026.11
+
+ESPHome 2026.11 removed `format_hex_pretty()`, which every packet log line used, so the
+build failed with `'format_hex_pretty' was not declared in this scope`. The component now has
+its own `t4_hex()` helper with the same dot-separated output (`00.03.50.90`), and builds on
+older ESPHome too. The `(N)` length suffix of the old helper is gone; nothing else changes.
+
 ## v1.3.6 — discarded frames really end on silence, and corrected counters
 
 - **`DISCARD` no longer resynchronises on a `0x00`.** v1.3.4 left that state on "the next

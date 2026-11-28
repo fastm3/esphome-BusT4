@@ -18,7 +18,31 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
+
+// Hex dump for logs, as "00.03.50.90": the dot-separated form every log line and doc in this
+// component uses. ESPHome 2026.11 removed the std::string format_hex_pretty() helper these
+// logs relied on (only the buffer-based format_hex_pretty_to() remains), so the component
+// carries its own and compiles on both older and newer ESPHome.
+inline std::string t4_hex(const uint8_t *data, size_t length) {
+  static const char DIGITS[] = "0123456789ABCDEF";
+  std::string out;
+  if (data == nullptr || length == 0)
+    return out;
+  out.reserve(length * 3);
+  for (size_t i = 0; i < length; i++) {
+    if (i > 0)
+      out += '.';
+    out += DIGITS[data[i] >> 4];
+    out += DIGITS[data[i] & 0x0F];
+  }
+  return out;
+}
+
+inline std::string t4_hex(const std::vector<uint8_t> &data) { return t4_hex(data.data(), data.size()); }
 
 static constexpr uint8_t T4_BREAK = 0x00;
 static constexpr uint8_t T4_SYNC = 0x55;
