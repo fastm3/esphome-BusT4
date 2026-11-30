@@ -4,6 +4,7 @@
 #include <freertos/queue.h>
 #include <atomic>
 #include <functional>
+#include <string>
 #include <vector>
 #include "esphome/components/uart/uart.h"
 #include "t4_packet.h"
@@ -15,6 +16,19 @@ namespace esphome::bus_t4 {
 
 // Forward declaration
 class BusT4Device;
+
+// One device seen on the bus, by its address. Identity strings come from the standard
+// registers every device implements (sebo-b/bust4 spec 5.1: 00/08 maker, 00/09 product,
+// 00/0A hardware, 00/0B firmware); type from WHO (00/04) or from the sender class of a DEP frame.
+struct BusT4Node {
+  T4Source address{0, 0};
+  uint8_t type{0xFF};  // 0xFF = not known yet
+  std::string maker;
+  std::string product;
+  std::string hardware;
+  std::string firmware;
+  uint32_t last_seen{0};
+};
 
 // A queued transmission, already framed. Packets and raw sends share one path so that
 // nothing writes to the UART outside the bus task.
@@ -69,12 +83,35 @@ class BusT4Component final : public Component, public uart::UARTDevice {
   // otherwise queue into nothing, silently.
   bool is_ready() const { return txQueue_ != nullptr; }
 
+  // Bus scan: who is on the bus (spec 4.5, 5.1). Every device that sends a frame is noted;
+  // scan_bus() also asks all of them for their type (WHO, broadcast) and then for maker,
+  // product, hardware and firmware. One scan runs by itself shortly after boot.
+  void scan_bus();
+  bool is_scanning() const { return this->scan_state_ != ScanState::IDLE; }
+  const std::vector<BusT4Node> &get_bus_nodes() const { return this->nodes_; }
+  size_t get_bus_node_count() const { return this->nodes_.size(); }
+  // One line per device, e.g. "00.03 control unit: NICE MC824H, hw ..., fw CD08", capped to fit
+  // a Home Assistant state (255 characters).
+  std::string get_bus_nodes_text() const;
+  static const char *node_type_name(uint8_t type);
+
  private:
   // Receive and transmit share one task so a send can never land mid-frame
   void busTask();
   static void busTaskThunk(void *self) { static_cast<BusT4Component *>(self)->busTask(); }
 
   bool queue_frame(const T4Frame &frame, TickType_t xTicksToWait);
+
+  // Bus scan
+  enum class ScanState : uint8_t { IDLE, WHO_SENT, QUERYING };
+  void note_packet_(const T4Packet &packet);
+  BusT4Node *find_node_(const T4Source &address, bool create);
+  void query_identities_();
+  void log_nodes_() const;
+  std::vector<BusT4Node> nodes_;
+  ScanState scan_state_{ScanState::IDLE};
+  uint32_t scan_phase_start_{0};
+  bool boot_scan_done_{false};
 
   // Send a BusT4 break signal (~1ms low pulse) before each packet.
   // Temporarily lowers UART baud rate to produce the correct break duration.

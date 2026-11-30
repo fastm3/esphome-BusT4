@@ -8,12 +8,14 @@
 
 #include <esp_rom_sys.h>
 
+#include <cstdio>
+
 namespace esphome::bus_t4 {
 
 static const char *TAG = "bus_t4";
 
 // Bumped when tagging a release; checked against the tag by CI
-static const char *VERSION = "1.3.8";
+static const char *VERSION = "1.3.9";
 
 // Break signal baud rate: sending 0x00 at 9200 baud produces a ~1ms low pulse
 // on a 19200 baud bus. Reference: pruwait/Nice_BusT4 nice-bust4.h
@@ -43,6 +45,14 @@ static constexpr uint32_t DISCARD_SILENCE_MS = 15;
 static constexpr uint8_t RX_DRAIN_LIMIT = 64;
 
 static constexpr TickType_t TX_MIN_INTERVAL = pdMS_TO_TICKS(100);
+
+// Bus scan timing. Replies come within ~55 ms (spec 2.4) but control units reply with a random
+// backoff to a broadcast, so the WHO window is generous. Identity reads are 4 per device at one
+// frame per ~100-200 ms. The boot scan starts once the cover's own init is normally done.
+static constexpr uint32_t BOOT_SCAN_DELAY_MS = 30000;
+static constexpr uint32_t SCAN_WHO_WINDOW_MS = 2000;
+static constexpr uint32_t SCAN_QUERY_WINDOW_MS = 8000;
+static constexpr size_t MAX_BUS_NODES = 12;
 
 namespace {
 
@@ -118,10 +128,28 @@ void BusT4Component::loop() {
                t4_hex(packet.data, packet.size).c_str());
     }
 
+    this->note_packet_(packet);
+
     // Dispatch to all registered devices
     for (auto *device : devices_) {
       device->on_packet(packet);
     }
+  }
+
+  // Bus scan scheduling. The first scan waits until the cover has identified the control unit,
+  // so the two do not compete for the bus at boot.
+  const uint32_t now = millis();
+  if (!this->boot_scan_done_ && now > BOOT_SCAN_DELAY_MS) {
+    this->boot_scan_done_ = true;
+    this->scan_bus();
+  }
+  if (this->scan_state_ == ScanState::WHO_SENT && now - this->scan_phase_start_ >= SCAN_WHO_WINDOW_MS) {
+    this->query_identities_();
+    this->scan_state_ = ScanState::QUERYING;
+    this->scan_phase_start_ = now;
+  } else if (this->scan_state_ == ScanState::QUERYING && now - this->scan_phase_start_ >= SCAN_QUERY_WINDOW_MS) {
+    this->scan_state_ = ScanState::IDLE;
+    this->log_nodes_();
   }
 }
 
@@ -129,6 +157,163 @@ void BusT4Component::dump_config() {
   ESP_LOGCONFIG(TAG, "BusT4:");
   ESP_LOGCONFIG(TAG, "  Version: %s", VERSION);
   ESP_LOGCONFIG(TAG, "  Address: 0x%02X%02X", address_.address, address_.endpoint);
+  if (this->nodes_.empty()) {
+    ESP_LOGCONFIG(TAG, "  Devices on the bus: none seen yet (a scan runs %us after boot)",
+                  (unsigned) (BOOT_SCAN_DELAY_MS / 1000));
+  } else {
+    ESP_LOGCONFIG(TAG, "  Devices on the bus: %u", (unsigned) this->nodes_.size());
+    for (const auto &n : this->nodes_) {
+      ESP_LOGCONFIG(TAG, "    %02X.%02X %s%s%s%s%s%s%s", n.address.address, n.address.endpoint,
+                    node_type_name(n.type), n.product.empty() ? "" : ": ", n.maker.c_str(),
+                    n.maker.empty() ? "" : " ", n.product.c_str(), n.firmware.empty() ? "" : ", fw ",
+                    n.firmware.c_str());
+    }
+  }
+}
+
+// ---- Bus scan (sebo-b/bust4 spec 4.5 discovery, 5.1 standard registers) ----
+
+const char *BusT4Component::node_type_name(uint8_t type) {
+  switch (type) {
+    case 0x01: return "programming tool";
+    case 0x02: return "Wi-Fi interface";
+    case 0x04: return "control unit";
+    case 0x06: return "screen";
+    case 0x0A: return "radio receiver";
+    case 0x11: return "power supply";
+    case 0xFF: return "device (type not reported)";
+    default: return "device";
+  }
+}
+
+BusT4Node *BusT4Component::find_node_(const T4Source &address, bool create) {
+  for (auto &n : this->nodes_) {
+    if (n.address == address)
+      return &n;
+  }
+  if (!create || this->nodes_.size() >= MAX_BUS_NODES)
+    return nullptr;
+  BusT4Node node;
+  node.address = address;
+  this->nodes_.push_back(node);
+  ESP_LOGD(TAG, "New device on the bus: %02X.%02X", address.address, address.endpoint);
+  return &this->nodes_.back();
+}
+
+void BusT4Component::note_packet_(const T4Packet &packet) {
+  // A broadcast or wildcard source is not a device address
+  if (packet.header.from.address == 0xFF || (packet.header.from.endpoint & 0x7F) == 0x7F)
+    return;
+  BusT4Node *node = this->find_node_(packet.header.from, true);
+  if (node == nullptr)
+    return;
+  node->last_seen = millis();
+
+  // DEP: the first message byte is the sender class (spec 3), as good as a WHO answer
+  if (packet.header.protocol == DEP) {
+    if (node->type == 0xFF && packet.size >= 8)
+      node->type = packet.message.device;
+    return;
+  }
+
+  // DMP: only successful GET replies on the standard device (00) carry identity
+  if (packet.header.protocol != DMP || packet.message.device != FOR_ALL || packet.message.dmp.status != ERR_NONE ||
+      packet.message.dmp.flags != RSP_GET_COMPLETE)
+    return;
+  const uint8_t len = t4_dmp_payload_len(packet);
+  if (len == 0)
+    return;
+  const uint8_t *data = packet.data + 12;
+
+  // Identity strings are ASCII, sometimes NUL-padded
+  auto text = [data, len]() {
+    std::string s;
+    for (uint8_t i = 0; i < len && data[i] != 0; i++) {
+      if (data[i] >= 0x20 && data[i] < 0x7F)
+        s += static_cast<char>(data[i]);
+    }
+    while (!s.empty() && s.back() == ' ')
+      s.pop_back();
+    return s;
+  };
+
+  switch (packet.message.command) {
+    case INF_WHO: node->type = data[0]; break;
+    case INF_MAN: node->maker = text(); break;
+    case INF_PRD: node->product = text(); break;
+    case INF_HWR: node->hardware = text(); break;
+    case INF_FRM: node->firmware = text(); break;
+    default: break;
+  }
+}
+
+void BusT4Component::scan_bus() {
+  if (!this->is_ready())
+    return;
+  if (this->scan_state_ != ScanState::IDLE) {
+    ESP_LOGD(TAG, "Bus scan already running");
+    return;
+  }
+  ESP_LOGI(TAG, "Scanning the bus (WHO to all devices)");
+  uint8_t msg[5] = {FOR_ALL, INF_WHO, REQ_GET, 0x00, 0x00};
+  T4Packet who(T4Source{0xFF, 0xFF}, this->address_, DMP, msg, sizeof(msg));
+  if (!this->write(&who, pdMS_TO_TICKS(30))) {
+    ESP_LOGW(TAG, "Bus scan: transmit queue full, try again later");
+    return;
+  }
+  this->scan_state_ = ScanState::WHO_SENT;
+  this->scan_phase_start_ = millis();
+}
+
+void BusT4Component::query_identities_() {
+  static const uint8_t REGS[] = {INF_MAN, INF_PRD, INF_HWR, INF_FRM};
+  for (const auto &n : this->nodes_) {
+    for (uint8_t reg : REGS) {
+      uint8_t msg[5] = {FOR_ALL, reg, REQ_GET, 0x00, 0x00};
+      T4Packet req(n.address, this->address_, DMP, msg, sizeof(msg));
+      if (!this->write(&req, pdMS_TO_TICKS(30))) {
+        ESP_LOGW(TAG, "Bus scan: transmit queue full, identity reads cut short");
+        return;
+      }
+    }
+  }
+}
+
+void BusT4Component::log_nodes_() const {
+  ESP_LOGI(TAG, "Bus scan done: %u device(s) besides this interface", (unsigned) this->nodes_.size());
+  for (const auto &n : this->nodes_) {
+    ESP_LOGI(TAG, "  %02X.%02X %s | maker '%s' | product '%s' | hw '%s' | fw '%s'", n.address.address,
+             n.address.endpoint, node_type_name(n.type), n.maker.c_str(), n.product.c_str(), n.hardware.c_str(),
+             n.firmware.c_str());
+  }
+}
+
+std::string BusT4Component::get_bus_nodes_text() const {
+  if (this->nodes_.empty())
+    return this->is_scanning() ? "Scanning..." : "No device seen yet";
+  std::string out;
+  for (const auto &n : this->nodes_) {
+    char addr[8];
+    snprintf(addr, sizeof(addr), "%02X.%02X", n.address.address, n.address.endpoint);
+    std::string line = std::string(addr) + " " + node_type_name(n.type);
+    std::string id;
+    if (!n.maker.empty())
+      id += n.maker;
+    if (!n.product.empty())
+      id += (id.empty() ? "" : " ") + n.product;
+    if (!n.firmware.empty())
+      id += (id.empty() ? "fw " : ", fw ") + n.firmware;
+    if (!id.empty())
+      line += ": " + id;
+    if (!out.empty())
+      line = "; " + line;
+    if (out.size() + line.size() > 250) {
+      out += "; ...";
+      break;
+    }
+    out += line;
+  }
+  return out;
 }
 
 void BusT4Component::busTask() {

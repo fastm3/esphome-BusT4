@@ -4,6 +4,13 @@ All notable changes to this fork. The base is
 [`makstech/esphome-BusT4`](https://github.com/makstech/esphome-BusT4) v1.2.2;
 see [Releases](https://github.com/makstech/esphome-BusT4/releases) for the upstream history.
 
+## v1.3.9 — bus scan
+
+- Devices heard on the bus are noted by address, with their type from DEP sender classes.
+- `scan_bus()`: WHO to all devices, then maker / product / hardware / firmware of each (spec
+  4.5, 5.1). Runs once 30 s after boot; result in the log, in `dump_config` and in
+  `get_bus_nodes_text()`. `example.yaml` gets a "Scan bus" button and a "Bus devices" sensor.
+
 ## v1.3.8 — 0x06 is pre-flashing; control-unit diagnostics decoded
 
 Cross-checked with the [sebo-b/bust4](https://github.com/sebo-b/bust4) specification.
