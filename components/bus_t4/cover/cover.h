@@ -107,6 +107,9 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   // Request one parameter; motor < 0 sends no argument, otherwise the motor
   // index goes in the request (required by the MC824H for per-motor values)
   void request_register(uint8_t reg, int8_t motor);
+  // Ask the control unit for a register's descriptor (INFO, bust4 spec 4.5): size, range,
+  // step and unit as the unit itself defines them. The reply is decoded into the log.
+  void request_descriptor(uint8_t reg);
 
   // Diagnostics decoded from frames the control unit already sends (sebo-b/bust4 spec:
   // state events 3.4, automation status 04/01 in 8.1). Raw codes, plus English labels for
@@ -135,9 +138,6 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
 
   // Request current position from controller
   void request_position();
-  // Ask the control unit for a register's descriptor (INFO, bust4 spec 4.5): size, range,
-  // step and unit as the unit itself defines them. The reply is decoded into the log.
-  void request_descriptor(uint8_t reg);
 
   // Request status from controller
   void request_status();
