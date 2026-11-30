@@ -28,12 +28,6 @@ static constexpr float LEARNING_DEVIATION_THRESHOLD = 0.10f;
 // Discovery rounds to wait for a device type 0x04 answer before trusting the address
 static constexpr uint8_t DISCOVERY_TYPE_ATTEMPTS = 3;
 
-// Upper bound on how long a commanded manoeuvre may take to be reported as
-// started. A control unit answers a command with STA_ENDTIME, describing the
-// *previous* run, so that status has to be ignored until the run we asked for
-// is announced - but not forever, in case it never starts.
-static constexpr uint32_t COMMAND_START_TIMEOUT = 5000;
-
 // Reported by controllers for a position they do not know
 static constexpr uint16_t POSITION_UNKNOWN = 0xFFFF;
 
@@ -106,12 +100,21 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   // index goes in the request (required by the MC824H for per-motor values)
   void request_register(uint8_t reg, int8_t motor);
 
-  // Commands, tracked so the acknowledgement of the previous manoeuvre is not
-  // mistaken for the end of the one just requested (see STA_ENDTIME handling).
-  // These hide the BusT4Device overloads on purpose: every caller - control(),
-  // the YAML buttons and the lock - goes through them.
-  void send_cmd(T4Command cmd);
-  void send_cmd(T4Command cmd, T4Device device);
+  // Diagnostics decoded from frames the control unit already sends (sebo-b/bust4 spec:
+  // state events 3.4, automation status 04/01 in 8.1). Raw codes, plus English labels for
+  // template text sensors.
+  uint8_t get_state() const { return this->state_; }                  // spec 7.1
+  uint8_t get_last_cause() const { return this->last_cause_; }        // spec 7.2, state events
+  uint8_t get_last_result() const { return this->last_result_; }      // spec 7.3, 04/01 byte 2
+  uint8_t get_advanced_diag() const { return this->advanced_diag_; }  // spec 7.4, 04/01 byte 3
+  const char *get_state_text() const { return state_name(this->state_); }
+  const char *get_last_cause_text() const { return cause_name(this->last_cause_); }
+  const char *get_last_result_text() const { return result_name(this->last_result_); }
+  const char *get_advanced_diag_text() const { return advanced_diag_name(this->advanced_diag_); }
+  static const char *state_name(uint8_t state);
+  static const char *cause_name(uint8_t cause);
+  static const char *result_name(uint8_t result);
+  static const char *advanced_diag_name(uint8_t code);
 
  protected:
   void control(const cover::CoverCall &call) override;
@@ -210,10 +213,11 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   // Raw parameter readers (bus_t4 sensor platform)
   std::vector<BusT4RegisterSensor *> register_readers_;
 
-  // Command tracking: a command was sent and the controller has not yet
-  // reported the matching OPENING/CLOSING status
-  uint32_t last_command_time_{0};
-  bool awaiting_movement_start_{false};
+  // Diagnostics (see the getters above)
+  uint8_t state_{0};
+  uint8_t last_cause_{0};
+  uint8_t last_result_{0};
+  uint8_t advanced_diag_{0};
 
   // State tracking for change detection
   cover::CoverOperation last_published_op_{cover::COVER_OPERATION_IDLE};

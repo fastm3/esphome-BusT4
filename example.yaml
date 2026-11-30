@@ -229,3 +229,32 @@ sensor:
     accuracy_decimals: 0
     lambda: 'return id(bus).get_rx_packets();'
 
+
+# What the control unit reports about its own state, decoded from frames it already sends
+# (see the sebo-b/bust4 spec, chapters 3.4, 7 and 8.1). "Last cause" says what moved the gate
+# (radio, bus command, photocell...); "Last manoeuvre result" and "Diagnostic" say why a
+# manoeuvre stopped or did not start - e.g. a photocell active before the manoeuvre.
+text_sensor:
+  - platform: template
+    name: "Gate state"
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: 'return {id(gate).get_state_text()};'
+
+  - platform: template
+    name: "Gate last cause"
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: 'return {id(gate).get_last_cause_text()};'
+
+  - platform: template
+    name: "Gate last manoeuvre result"
+    entity_category: diagnostic
+    update_interval: 15s
+    lambda: 'return {id(gate).get_last_result_text()};'
+
+  - platform: template
+    name: "Gate diagnostic"
+    entity_category: diagnostic
+    update_interval: 15s
+    lambda: 'return {id(gate).get_advanced_diag_text()};'

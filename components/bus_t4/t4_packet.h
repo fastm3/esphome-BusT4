@@ -155,11 +155,18 @@ enum T4GateStatus : uint8_t {
   STA_CLOSING = 0x03,
   STA_OPENED = 0x04,
   STA_CLOSED = 0x05,
-  STA_ENDTIME = 0x06,       // Maneuver ended by timeout
-  STA_PART_OPENED = 0x10,   // Partially opened
-  // Alternate status codes used by some controllers (e.g., Road 400)
-  STA_OPENING_ALT = 0x83,   // Opening (alternate)
-  STA_CLOSING_ALT = 0x84,   // Closing (alternate)
+  // 0x06 is PRE-FLASHING, not "manoeuvre ended by timeout" as this code was long named: the
+  // control unit reports it between accepting a command and the leaves moving, for the
+  // pre-flash time (0x95 opening / 0x99 closing). Source: sebo-b/bust4 spec, section 7.1.
+  STA_PREFLASH = 0x06,
+  STA_ENDTIME = STA_PREFLASH,  // Deprecated name, kept so existing YAML lambdas still build
+  STA_PAUSED = 0x07,           // Open, paused before the automatic close (spec 7.1)
+  STA_PART_OPENED = 0x10,      // Stopped in partial position 1
+  // The spec lists 0x83 / 0x84 (131 / 132) as input *events*, "opened / closed by command",
+  // seen right after a bus command. They do mark the start of a movement, so they are handled
+  // as opening / closing.
+  STA_OPENING_ALT = 0x83,
+  STA_CLOSING_ALT = 0x84,
 };
 
 // Operation status in RSP packets (byte 11)

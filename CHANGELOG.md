@@ -4,6 +4,19 @@ All notable changes to this fork. The base is
 [`makstech/esphome-BusT4`](https://github.com/makstech/esphome-BusT4) v1.2.2;
 see [Releases](https://github.com/makstech/esphome-BusT4/releases) for the upstream history.
 
+## v1.3.8 — 0x06 is pre-flashing; control-unit diagnostics decoded
+
+Cross-checked with the [sebo-b/bust4](https://github.com/sebo-b/bust4) specification.
+
+- State `0x06` is **pre-flashing**, not "ended by timeout": the cover no longer goes IDLE with
+  a clamped position between an order and the leaves moving, whoever sent the order (v1.3.3
+  only covered orders from this component). The v1.3.3 timer is removed; `STA_ENDTIME` stays
+  as a deprecated alias. State `0x07` (paused before automatic close) is now handled.
+- New getters: state, cause of the last change, last manoeuvre result and advanced diagnostic,
+  with English labels; shown as text sensors in `example.yaml`.
+- `docs/MC824H.md`: `0x28`/`0x29` are the phase shift, `0xA4` the current-limiter exclusion
+  zone; ranges and steps added from the spec.
+
 ## v1.3.7 — builds with ESPHome 2026.11
 
 ESPHome 2026.11 removed `format_hex_pretty()`, which every packet log line used, so the

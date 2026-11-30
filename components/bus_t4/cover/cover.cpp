@@ -244,14 +244,6 @@ void BusT4Cover::control(const cover::CoverCall &call) {
   }
 }
 
-void BusT4Cover::send_cmd(T4Command cmd) { send_cmd(cmd, OVIEW); }
-
-void BusT4Cover::send_cmd(T4Command cmd, T4Device device) {
-  this->last_command_time_ = millis();
-  this->awaiting_movement_start_ = true;
-  BusT4Device::send_cmd(cmd, device);
-}
-
 void BusT4Cover::on_packet(const T4Packet &packet) {
   // Check if this is an OXI receiver packet (remote control)
   // These packets have target FOR_OXI (0x0A) in byte 9
@@ -300,6 +292,17 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
   // Check for RUN command responses (command byte may have 0x80 subtracted)
   if (command == RUN || command == (RUN - 0x80) || command == OP_STOP || command == OP_OPEN || command == OP_CLOSE) {
     uint8_t status = packet.data[DEP_DATA_OFFSET];
+    this->state_ = status;
+
+    // A state event (command 0x02) in its long form, 04 02 <state> <cause> 00 00 <fault> 00,
+    // also says what caused the change and the fault code (spec 3.4). The short 6-byte form
+    // carries neither, so the previous values are kept.
+    if (command == (RUN - 0x80) && packet.size >= 16) {
+      this->last_cause_ = packet.data[DEP_DATA_OFFSET + 1];
+      this->last_result_ = packet.data[DEP_DATA_OFFSET + 4];
+      ESP_LOGI(TAG, "State %s, cause: %s, fault: %s", state_name(status), cause_name(this->last_cause_),
+               result_name(this->last_result_));
+    }
 
     ESP_LOGD(TAG, "RUN/Command response: status=0x%02X", status);
 
@@ -308,7 +311,6 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
       case STA_OPENING:
       case STA_OPENING_ALT:  // Alternate code used by Road 400 and others
         ESP_LOGI(TAG, "Gate opening");
-        awaiting_movement_start_ = false;
         if (current_operation != cover::COVER_OPERATION_OPENING) {
           movement_start_time_ = millis();
           position_at_start_ = this->position;
@@ -323,7 +325,6 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
       case STA_CLOSING:
       case STA_CLOSING_ALT:  // Alternate code used by Road 400 and others
         ESP_LOGI(TAG, "Gate closing");
-        awaiting_movement_start_ = false;
         if (current_operation != cover::COVER_OPERATION_CLOSING) {
           movement_start_time_ = millis();
           position_at_start_ = this->position;
@@ -337,7 +338,6 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
 
       case STA_OPENED:
         ESP_LOGI(TAG, "Gate fully open");
-        awaiting_movement_start_ = false;
         learn_open_position();
         // Finish learning open duration if we were learning
         if (learning_open_) {
@@ -352,7 +352,6 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
 
       case STA_CLOSED:
         ESP_LOGI(TAG, "Gate fully closed");
-        awaiting_movement_start_ = false;
         // Finish learning close duration if we were learning
         if (learning_close_) {
           finish_learning_close();
@@ -385,34 +384,21 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
         request_status_confirmation();
         break;  // Publish now with clamped position, update when confirmed
 
-      case STA_ENDTIME:
-        // The control unit answers a command with STA_ENDTIME, which describes
-        // the *previous* manoeuvre rather than the one just requested. Taking it
-        // as the end published IDLE with a stale position for the few seconds
-        // the controller needs to report OPENING/CLOSING. The window closes as
-        // soon as that status arrives, with COMMAND_START_TIMEOUT as a guard for
-        // a manoeuvre that never starts.
-        if (awaiting_movement_start_ && (millis() - last_command_time_ < COMMAND_START_TIMEOUT)) {
-          ESP_LOGD(TAG, "Ignoring STA_ENDTIME %lu ms after a command (acknowledges the previous run)",
-                   (unsigned long) (millis() - last_command_time_));
-          break;
-        }
-        awaiting_movement_start_ = false;
-        ESP_LOGI(TAG, "Gate operation ended (timeout)");
-        cancel_learning();  // Timeout, can't learn
-        last_operation_ = current_operation;
+      case STA_PREFLASH:
+        // The order was accepted and the leaves start once the pre-flash time (0x95 / 0x99)
+        // has elapsed: a start, not an end. Keep the current state and wait for OPENING /
+        // CLOSING. Up to v1.3.6 this code was read as "ended by timeout", which published IDLE
+        // with a clamped position for those seconds - and v1.3.3's guard only covered orders
+        // sent by this component, not a remote or the keypad.
+        ESP_LOGI(TAG, "Gate pre-flashing, movement about to start");
+        break;
+
+      case STA_PAUSED:
+        ESP_LOGI(TAG, "Gate open, paused before automatic close");
         current_operation = cover::COVER_OPERATION_IDLE;
         target_position_ = -1.0f;
         movement_start_time_ = 0;
-        // Don't trust time-based position at endpoints
-        if (this->position <= 0.02f) {
-          this->position = 0.05f;
-        } else if (this->position >= 0.98f) {
-          this->position = 0.95f;
-        }
-        // Request actual status to confirm position
-        request_status_confirmation();
-        break;  // Publish now with clamped position, update when confirmed
+        break;
 
       case STA_PART_OPENED:
         ESP_LOGI(TAG, "Gate partially open");
@@ -464,7 +450,10 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
         this->position = cover::COVER_CLOSED;
         break;
       case STA_STOPPED:
+      case STA_PAUSED:
         current_operation = cover::COVER_OPERATION_IDLE;
+        break;
+      case STA_PREFLASH:  // movement about to start, nothing to change yet
         break;
     }
 
@@ -594,6 +583,17 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
     case INF_STATUS: {
       // Gate status response
       uint8_t gate_status = packet.data[DATA_OFFSET];
+      this->state_ = gate_status;
+      // 04/01 is <state> <flags> <last manoeuvre result> <advanced diagnostic> (spec 8.1)
+      if (payload_len >= 4) {
+        if (packet.data[DATA_OFFSET + 2] != this->last_result_ ||
+            packet.data[DATA_OFFSET + 3] != this->advanced_diag_) {
+          ESP_LOGI(TAG, "Last manoeuvre result: %s, diagnostic: %s",
+                   result_name(packet.data[DATA_OFFSET + 2]), advanced_diag_name(packet.data[DATA_OFFSET + 3]));
+        }
+        this->last_result_ = packet.data[DATA_OFFSET + 2];
+        this->advanced_diag_ = packet.data[DATA_OFFSET + 3];
+      }
       ESP_LOGI(TAG, "Gate status: 0x%02X%s", gate_status,
                awaiting_confirmation_ ? " (confirmation)" : "");
 
@@ -619,6 +619,9 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
         case STA_CLOSING:
           current_operation = cover::COVER_OPERATION_CLOSING;
           break;
+        case STA_PREFLASH:
+          break;  // movement about to start
+        case STA_PAUSED:
         case STA_STOPPED:
         case STA_UNKNOWN:
         case STA_PART_OPENED:
@@ -1391,6 +1394,91 @@ uint32_t BusT4Cover::get_discovery_interval() const {
   static const uint32_t intervals[] = {1000, 2000, 4000, 8000, 10000};
   uint8_t idx = std::min(discovery_attempts_, (uint8_t)4);
   return intervals[idx];
+}
+
+// Labels from the sebo-b/bust4 specification (Apache-2.0), chapter 7. Codes not listed there
+// are reported as "Unknown", never guessed.
+const char *BusT4Cover::state_name(uint8_t state) {
+  switch (state) {
+    case 1: return "Stopped";
+    case 2: return "Opening";
+    case 3: return "Closing";
+    case 4: return "Open";
+    case 5: return "Closed";
+    case 6: return "Pre-flashing";
+    case 7: return "Paused before automatic close";
+    case 8: return "Searching devices";
+    case 9: return "Searching positions";
+    case 10: return "Device search finished";
+    case 11: return "Position search finished";
+    case 12: return "Device search failed";
+    case 13: return "Position search failed";
+    case 16: return "Stopped in partial 1";
+    case 17: return "Stopped in partial 2";
+    case 18: return "Stopped in partial 3";
+    case 131: return "Opened by command";
+    case 132: return "Closed by command";
+    default: return "Unknown";
+  }
+}
+
+const char *BusT4Cover::cause_name(uint8_t cause) {
+  switch (cause) {
+    case 0: return "None";
+    case 1: return "Radio";
+    case 2: case 3: case 4: case 5: return "BlueBus key";
+    case 6: return "Sensitive edge";
+    case 7: case 8: case 9: case 32: case 35: case 36: return "Input";
+    case 10: case 11: case 12: case 13: case 14: case 15: case 16: return "Photocell";
+    case 17: case 18: return "Photo open";
+    case 19: case 20: case 21: return "Edge sensor";
+    case 22: case 23: case 24: return "Edge sensor, halt";
+    case 25: return "Bus command";
+    case 26: case 27: case 28: case 29: return "Bus command input";
+    case 30: case 31: return "Loop";
+    case 33: case 34: return "Test box button";
+    case 37: case 38: return "Limit switch";
+    case 101: case 102: case 103: case 104: case 105: return "Radio command";
+    default: return "Unknown";
+  }
+}
+
+const char *BusT4Cover::result_name(uint8_t result) {
+  static const char *const NAMES[] = {
+      "No fault", "BlueBus error", "Photocell intervention", "Obstacle (force limiter)",
+      "STOP input", "Internal parameter error", "Maximum manoeuvres per hour", "Electric anomaly",
+      "Blocking command already present", "Automation blocked", "Obstacle (encoder)", "Motor fault",
+  };
+  return result < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[result] : "Unknown";
+}
+
+const char *BusT4Cover::advanced_diag_name(uint8_t code) {
+  static const char *const NAMES[] = {
+      "None", "Logic board not provisioned", "Logic/motor board mismatch",
+      "Product or hardware code missing", "Hardware version not supported", "Hardware error on slave",
+      "Both limit switches active", "Short circuit on BlueBus input", "Position programming error",
+      "I/O expansion mismatch", "Anti-burglary activated", "Release input on sliding gate",
+      "Obstacle (current)", "Obstacle (encoder)", "Safety fault during position search",
+      "Release input during position search", "Inconsistent manoeuvre times",
+      "Open photo active before manoeuvre", "Open photo (coast) active before manoeuvre",
+      "Open phototest failure", "Open phototest failure", "Open phototest failure",
+      "Open phototest failure", "Close photo active before manoeuvre",
+      "Close photo (coast) active before manoeuvre", "Close phototest failure",
+      "Close phototest failure", "Close phototest failure", "Close phototest failure",
+      "BlueBus device search failed", "BlueBus scan failed at start-up",
+      "Halt input safety test failed", "Obstacle (force map)",
+      "Safety fault during sectional position search", "Safety fault during manoeuvre",
+      "Motor low input voltage", "Work-time timeout", "Floor not found", "Motor address mismatch",
+      "I/O expansion mismatch at start-up", "Motor board provisioning inconsistent",
+      "Motor board not responding", "Radio board not responding", "Motor board scan failed",
+      "Motor command set mismatch", "Motor hardware kit incorrect", "Parameter transfer to motor failed",
+      "Motor overcurrent", "Motor disconnected", "Radio command set mismatch",
+      "Integrated radio not answering", "Integrated Wi-Fi not answering", "Product table mismatch",
+      "Module configuration complete", "Firmware upgrade incomplete",
+      "Module replaced with a non-spare part", "All modules replaced with spare parts",
+      "Motor over temperature",
+  };
+  return code < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[code] : "Unknown";
 }
 
 } // namespace esphome::bus_t4
