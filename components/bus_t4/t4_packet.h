@@ -130,6 +130,7 @@ enum T4ResponseType : uint8_t {
   RSP_GET_COMPLETE = 0x19,      // GET response complete (0x99 - 0x80)
   RSP_GET_INCOMPLETE = 0x18,    // GET response incomplete, more data available
   RSP_SET_COMPLETE = 0x29,      // SET response complete (0xA9 - 0x80)
+  RSP_INFO = 0x09,              // INFO reply: a register's descriptor (bust4 spec 4.2, 4.5)
 };
 
 // Error codes (byte 13)

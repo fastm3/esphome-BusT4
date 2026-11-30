@@ -66,6 +66,24 @@ button:
     on_press:
       - lambda: id(bus).scan_bus();
 
+  # Ask the control unit how it defines the speed and force registers (size, range, step),
+  # instead of trusting a table. The answers are decoded into the log ("Descriptor 04/45: ...").
+  - platform: template
+    name: "Read speed and force descriptors"
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(gate).request_descriptor(0x42);
+      - delay: 300ms
+      - lambda: id(gate).request_descriptor(0x43);
+      - delay: 300ms
+      - lambda: id(gate).request_descriptor(0x45);
+      - delay: 300ms
+      - lambda: id(gate).request_descriptor(0x46);
+      - delay: 300ms
+      - lambda: id(gate).request_descriptor(0x4A);
+      - delay: 300ms
+      - lambda: id(gate).request_descriptor(0x4B);
+
   - platform: template
     name: "Partial Open 1"
     icon: "mdi:gate-arrow-right"

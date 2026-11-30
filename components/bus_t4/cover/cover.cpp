@@ -105,13 +105,38 @@ void BusT4Cover::loop() {
       publish_state_if_changed();
     }
 
+    // Leaves at the stop in the travel direction: the end-of-travel event is due now.
+    const bool at_stop = (current_operation == cover::COVER_OPERATION_OPENING && this->position >= 0.995f) ||
+                         (current_operation == cover::COVER_OPERATION_CLOSING && this->position <= 0.005f);
+    if (!at_stop) {
+      at_stop_since_ = 0;
+    } else if (at_stop_since_ == 0) {
+      at_stop_since_ = now;
+    }
+
     // Poll encoder position during movement (for devices that support it)
-    // Robus devices don't support position queries during movement
-    if (!is_robus_ && init_ok_) {
+    // Robus devices don't support position queries during movement. Not once the leaves are
+    // at the stop: that is exactly when the control unit sends its end-of-travel event, and a
+    // request on the wire at that instant can collide with it (the bus has no arbitration).
+    if (!is_robus_ && init_ok_ && !at_stop) {
       if (now - last_position_update_ >= position_report_interval_) {
         last_position_update_ = now;
         request_position();
       }
+    }
+
+    // A lost end-of-travel event left the cover "opening" until the next event (seen once:
+    // 57 s at 100 %, with a frame discarded at that moment). Ask for the status when the
+    // manoeuvre overruns its learned duration, or the leaves have sat at the stop for a while.
+    const uint32_t expected =
+        (current_operation == cover::COVER_OPERATION_OPENING ? open_duration_ : close_duration_) + MOVEMENT_OVERRUN_MS;
+    const bool overdue = elapsed > expected;
+    const bool stuck_at_stop = at_stop_since_ != 0 && now - at_stop_since_ >= AT_STOP_GRACE_MS;
+    if (init_ok_ && (overdue || stuck_at_stop) && now - last_recovery_request_ >= STATUS_RECOVERY_INTERVAL_MS) {
+      last_recovery_request_ = now;
+      ESP_LOGD(TAG, "No end-of-travel event yet (%s, %lu ms into the manoeuvre), asking for the status",
+               overdue ? "overdue" : "at the stop", (unsigned long) elapsed);
+      request_status();
     }
 
     // Check if we've reached target position (always check, don't rate-limit)
@@ -506,6 +531,14 @@ void BusT4Cover::parse_dmp_packet(const T4Packet &packet) {
       ESP_LOGD(TAG, "DMP error 0x%02X for cmd=0x%02X", status, command);
     } else {
       ESP_LOGW(TAG, "DMP error 0x%02X for cmd=0x%02X", status, command);
+    }
+    return;
+  }
+
+  // Descriptor replies (INFO) are only logged
+  if (flags == RSP_INFO) {
+    if (payload_len > 0 && packet.size >= DATA_OFFSET + payload_len) {
+      this->log_descriptor_(command, packet.data + DATA_OFFSET, payload_len);
     }
     return;
   }
@@ -1011,6 +1044,62 @@ void BusT4Cover::request_position() {
     send_info_request(FOR_CU, INF_CUR_POS, args, 1);
   } else {
     send_info_request(FOR_CU, INF_CUR_POS);
+  }
+}
+
+void BusT4Cover::request_descriptor(uint8_t reg) {
+  if (parent_ == nullptr) return;
+  uint8_t msg[5] = {FOR_CU, reg, REQ_GET_SUPP, 0x00, 0x00};
+  T4Packet packet(target_address_, parent_->get_address(), DMP, msg, sizeof(msg));
+  queue_packet_(&packet);
+}
+
+// Descriptor layout (bust4 spec 4.5): size | type | unit | flags | [index count] | list or
+// range. A range is min, max, step (each "size" bytes, big-endian), then an optional 2-byte
+// scale. The raw bytes are always logged, so a layout this decoder gets wrong stays readable.
+void BusT4Cover::log_descriptor_(uint8_t reg, const uint8_t *data, uint8_t len) {
+  ESP_LOGI(TAG, "Descriptor 04/%02X raw: %s", reg, t4_hex(data, len).c_str());
+  if (len < 4) return;
+  const uint8_t size = data[0] & 0x7F;
+  const uint8_t type = data[1];
+  const uint8_t unit = data[2];
+  const uint8_t flags = data[3];
+  uint8_t p = 4;
+  uint32_t indexes = 0;
+  if (flags & 0x80) {
+    const uint8_t w = flags & 0x03;
+    for (uint8_t i = 0; i < w && p < len; i++) indexes = (indexes << 8) | data[p++];
+  }
+  auto read = [&](uint32_t *out) {
+    if (size == 0 || size > 4 || p + size > len) return false;
+    uint32_t v = 0;
+    for (uint8_t i = 0; i < size; i++) v = (v << 8) | data[p++];
+    *out = v;
+    return true;
+  };
+  if (flags & 0x40) {
+    if (p >= len) return;
+    const uint8_t count = data[p++];
+    ESP_LOGI(TAG, "Descriptor 04/%02X: %u byte(s), unit 0x%02X, list of %u value(s)%s%s", reg, size, unit, count,
+             (flags & 0x20) ? ", the wire value is the item" : ", the wire value is the position in the list",
+             indexes ? ", per index" : "");
+    return;
+  }
+  uint32_t min_v, max_v, step;
+  if (!read(&min_v) || !read(&max_v) || !read(&step)) {
+    ESP_LOGI(TAG, "Descriptor 04/%02X: %u byte(s), type 0x%02X, unit 0x%02X, flags 0x%02X (no range)", reg, size,
+             type, unit, flags);
+    return;
+  }
+  uint16_t scale = 0;
+  if (p + 2 <= len) scale = (data[p] << 8) | data[p + 1];
+  if (scale != 0) {
+    ESP_LOGI(TAG, "Descriptor 04/%02X: %u byte(s)%s, range %lu..%lu step %lu, unit 0x%02X, %s %u", reg, size,
+             indexes ? " per index" : "", (unsigned long) min_v, (unsigned long) max_v, (unsigned long) step, unit,
+             (flags & 0x10) ? "divide by" : "multiply by", scale);
+  } else {
+    ESP_LOGI(TAG, "Descriptor 04/%02X: %u byte(s)%s, range %lu..%lu step %lu, unit 0x%02X", reg, size,
+             indexes ? " per index" : "", (unsigned long) min_v, (unsigned long) max_v, (unsigned long) step, unit);
   }
 }
 

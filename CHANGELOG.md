@@ -4,6 +4,16 @@ All notable changes to this fork. The base is
 [`makstech/esphome-BusT4`](https://github.com/makstech/esphome-BusT4) v1.2.2;
 see [Releases](https://github.com/makstech/esphome-BusT4/releases) for the upstream history.
 
+## v1.3.11 — a lost end-of-travel event is recovered; register descriptors
+
+- If the end-of-travel event is lost (once: the cover stayed "opening" 57 s at 100 % while a
+  corrupted frame was discarded), the status is read when the manoeuvre overruns its learned
+  duration by 5 s or the leaves have sat at the stop for 3 s, every 3 s until it arrives.
+- Position requests stop once the leaves are at the stop, which is when the control unit sends
+  that event: the bus has no arbitration, so a request at that instant can collide with it.
+- `request_descriptor(reg)` asks the control unit how it defines a register (size, range, step,
+  unit; bust4 spec 4.5) and decodes the INFO reply into the log, with the raw bytes.
+
 ## v1.3.10 — the cause is read from short state events
 
 The MC824H sends the cause in its 6-byte state events (`04 02 06 19 00 00` for a bus order,

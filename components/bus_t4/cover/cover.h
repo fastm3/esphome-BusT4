@@ -28,6 +28,14 @@ static constexpr float LEARNING_DEVIATION_THRESHOLD = 0.10f;
 // Discovery rounds to wait for a device type 0x04 answer before trusting the address
 static constexpr uint8_t DISCOVERY_TYPE_ATTEMPTS = 3;
 
+// Recovery of a lost end-of-travel event (a corrupted frame, or a collision with our own
+// position requests - the bus has no arbitration, bust4 spec 2.4). A manoeuvre running this
+// long past its learned duration, or leaves held at a stop this long, triggers a status read,
+// repeated at most every STATUS_RECOVERY_INTERVAL.
+static constexpr uint32_t MOVEMENT_OVERRUN_MS = 5000;
+static constexpr uint32_t AT_STOP_GRACE_MS = 3000;
+static constexpr uint32_t STATUS_RECOVERY_INTERVAL_MS = 3000;
+
 // Reported by controllers for a position they do not know
 static constexpr uint16_t POSITION_UNKNOWN = 0xFFFF;
 
@@ -127,6 +135,9 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
 
   // Request current position from controller
   void request_position();
+  // Ask the control unit for a register's descriptor (INFO, bust4 spec 4.5): size, range,
+  // step and unit as the unit itself defines them. The reply is decoded into the log.
+  void request_descriptor(uint8_t reg);
 
   // Request status from controller
   void request_status();
@@ -204,6 +215,9 @@ class BusT4Cover : public cover::Cover, public BusT4Device, public Component {
   uint32_t position_report_interval_{1000};  // Position report rate (ms)
   uint32_t last_init_attempt_{0};
   uint32_t last_status_refresh_{0};  // Periodic status refresh
+  uint32_t last_recovery_request_{0};  // Status read for a possibly lost end-of-travel event
+  uint32_t at_stop_since_{0};          // When the leaves reached the stop in the travel direction (0 = not)
+  void log_descriptor_(uint8_t reg, const uint8_t *data, uint8_t len);
 
   // Position source tracking
   bool force_estimated_position_{false};  // Ignore encoder reports, always estimate from timing
