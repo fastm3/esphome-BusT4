@@ -4,6 +4,13 @@ All notable changes to this fork. The base is
 [`makstech/esphome-BusT4`](https://github.com/makstech/esphome-BusT4) v1.2.2;
 see [Releases](https://github.com/makstech/esphome-BusT4/releases) for the upstream history.
 
+## v1.3.10 — the cause is read from short state events
+
+The MC824H sends the cause in its 6-byte state events (`04 02 06 19 00 00` for a bus order,
+`04 02 06 01 00 00` for a remote), where the spec example shows a zero; v1.3.8 only read it
+from the long form, so "last cause" stayed `None`. A non-zero cause is now taken from either
+form; the zero cause of the following events no longer overwrites it.
+
 ## v1.3.9 — bus scan
 
 - Devices heard on the bus are noted by address, with their type from DEP sender classes.

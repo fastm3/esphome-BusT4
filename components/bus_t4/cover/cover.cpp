@@ -294,14 +294,21 @@ void BusT4Cover::parse_dep_packet(const T4Packet &packet) {
     uint8_t status = packet.data[DEP_DATA_OFFSET];
     this->state_ = status;
 
-    // A state event (command 0x02) in its long form, 04 02 <state> <cause> 00 00 <fault> 00,
-    // also says what caused the change and the fault code (spec 3.4). The short 6-byte form
-    // carries neither, so the previous values are kept.
-    if (command == (RUN - 0x80) && packet.size >= 16) {
-      this->last_cause_ = packet.data[DEP_DATA_OFFSET + 1];
-      this->last_result_ = packet.data[DEP_DATA_OFFSET + 4];
-      ESP_LOGI(TAG, "State %s, cause: %s, fault: %s", state_name(status), cause_name(this->last_cause_),
-               result_name(this->last_result_));
+    // State event (command 0x02): 04 02 <state> <cause> 00 00 [<fault> 00] (spec 3.4).
+    // The spec shows the short 6-byte form with a zero cause, but the MC824H sends the cause
+    // in it too: 04 02 06 19 00 00 when an order arrives over the bus (25 = bus command),
+    // 04 02 06 01 00 00 for a remote (1 = radio). The events that follow (opening, open, ...)
+    // carry cause 0, so only a non-zero cause replaces the last one. The fault code is only in
+    // the long form.
+    if (command == (RUN - 0x80) && packet.size >= 12) {
+      const uint8_t cause = packet.data[DEP_DATA_OFFSET + 1];
+      if (cause != 0) {
+        this->last_cause_ = cause;
+        ESP_LOGI(TAG, "State %s, cause: %s (%u)", state_name(status), cause_name(cause), (unsigned) cause);
+      }
+      if (packet.size >= 16) {
+        this->last_result_ = packet.data[DEP_DATA_OFFSET + 4];
+      }
     }
 
     ESP_LOGD(TAG, "RUN/Command response: status=0x%02X", status);
